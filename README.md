@@ -17,10 +17,15 @@ This extension registers `blackboxai` as a custom provider and dynamically disco
 
 ## Install into your default client config (recommended)
 
-This avoids changing your working directory and keeps normal `pi` behavior:
+Clone this repo, then install via local path:
 
 ```bash
-pi install /home/kinderrs/src/ai/pi-blackboxai-extension/index.ts
+# Clone the repo
+git clone https://github.com/rkinder/pi-blackboxai-extension.git
+cd pi-blackboxai-extension
+
+# Install the extension
+pi install ./index.ts
 pi list
 ```
 
