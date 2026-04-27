@@ -71,8 +71,18 @@ Expected: JSON with `data[].id` entries.
 This extension assumes Blackbox chat/completions behavior is OpenAI-compatible.  
 If streaming/tool-call protocol differs, implement custom `streamSimple` (see `docs/custom-provider.md`).
 
+Important: this extension currently handles **model discovery + registration only**.  
+It does **not** add custom stream transport handling, retry logic, timeout tuning, or model-group fallback orchestration.
+
 ## Troubleshooting
 
 - `Invalid model name`: discovery failed or provider returned no models for your key.
 - `Authentication Error`: token type/header/endpoint mismatch for your account.
 - Placeholder model shown in `/model`: inspect startup warning logs and re-check `BLACKBOX_API_KEY`.
+- `503 ... MidStreamFallbackError ... APIConnectionError ... Stream error occurred ... Fallbacks=None`:
+  - Usually indicates a stream interruption in the host LiteLLM path with **no configured model-group fallback**.
+  - This extension is unlikely to be the direct cause unless it registered an invalid model ID.
+  - Verify selected model ID exists in `GET /v1/models`.
+  - Configure fallback model groups in your LiteLLM host/proxy layer.
+  - Configure retry/timeout policies in LiteLLM host/proxy for transient upstream failures.
+  - If instability persists, temporarily test non-stream requests to isolate stream transport issues.
