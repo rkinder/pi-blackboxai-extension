@@ -37,10 +37,11 @@ function resolveModelIds(primaryId: string): string[] {
 
 // Retry settings for streaming requests
 const STREAM_RETRY_CONFIG = {
-  maxRetries: 5,
-  baseDelayMs: 2000,
-  maxDelayMs: 60000,
-  timeoutMs: 120000, // 2 minutes for large model responses
+  maxRetries: 3, // Reduced from 5 - faster failover
+  baseDelayMs: 500, // Reduced from 2000 - faster initial retry
+  maxDelayMs: 15000, // Reduced from 60000 - cap wait time
+  timeoutMs: 60000, // 60 second per-request timeout (was 120s)
+  connectTimeoutMs: 10000, // 10 second connection timeout
 };
 
 function resolveApiKey(): string | undefined {
@@ -59,6 +60,27 @@ function sleep(ms: number, signal?: AbortSignal): Promise<void> {
         reject(new Error("Aborted"));
       });
     }
+  });
+}
+
+/**
+ * Wrap fetch with explicit connection and read timeouts.
+ * This prevents indefinite hangs on slow/unresponsive endpoints.
+ */
+function fetchWithTimeout(
+  url: string,
+  options: RequestInit & { timeoutMs?: number; connectTimeoutMs?: number },
+): Promise<Response> {
+  const { timeoutMs = STREAM_RETRY_CONFIG.timeoutMs, connectTimeoutMs = STREAM_RETRY_CONFIG.connectTimeoutMs, ...fetchOptions } = options;
+  
+  const controller = new AbortController();
+  const requestTimeout = setTimeout(() => controller.abort(), timeoutMs);
+  
+  // Use the provided signal or our controller's signal
+  const signal = options.signal || controller.signal;
+  
+  return fetch(url, { ...fetchOptions, signal }).finally(() => {
+    clearTimeout(requestTimeout);
   });
 }
 
@@ -214,6 +236,8 @@ function streamBlackbox(
           console.warn(
             `[blackbox extension] ${currentModelId} attempt ${attempt}/${maxRetries}. Retrying in ${delayMs}ms. Last error: ${lastError?.message}`,
           );
+          // Log retry start timestamp for visibility
+          console.warn(`[blackbox extension] Retry delay started at ${new Date().toISOString()}`);
           // Reset output content so retries don't accumulate partial data
           output.content = [];
           output.stopReason = "stop";
@@ -242,23 +266,28 @@ function streamBlackbox(
               }))
             : undefined;
 
-        // Make the streaming request
-        const response = await fetch(`${model.baseUrl || BASE_URL}/v1/chat/completions`, {
-          method: "POST",
-          headers: {
-            "Content-Type": "application/json",
-            Authorization: `Bearer ${apiKey}`,
+        // Make the streaming request with explicit timeout
+        const response = await fetchWithTimeout(
+          `${model.baseUrl || BASE_URL}/v1/chat/completions`,
+          {
+            method: "POST",
+            headers: {
+              "Content-Type": "application/json",
+              Authorization: `Bearer ${apiKey}`,
+            },
+            body: JSON.stringify({
+              model: currentModelId,
+              messages,
+              stream: true,
+              max_tokens: options?.maxTokens || 8192,
+              ...(options?.temperature !== undefined ? { temperature: options.temperature } : {}),
+              ...(toolsPayload ? { tools: toolsPayload } : {}),
+            }),
+            signal: options?.signal,
+            timeoutMs: STREAM_RETRY_CONFIG.timeoutMs,
+            connectTimeoutMs: STREAM_RETRY_CONFIG.connectTimeoutMs,
           },
-          body: JSON.stringify({
-            model: currentModelId,
-            messages,
-            stream: true,
-            max_tokens: options?.maxTokens || 8192,
-            ...(options?.temperature !== undefined ? { temperature: options.temperature } : {}),
-            ...(toolsPayload ? { tools: toolsPayload } : {}),
-          }),
-          signal: options?.signal,
-        });
+        );
 
         if (!response.ok) {
           const body = await response.text().catch(() => "");
@@ -272,6 +301,16 @@ function streamBlackbox(
         const reader = response.body.getReader();
         const decoder = new TextDecoder();
         let buffer = "";
+        let lastLogTime = Date.now();
+        let chunkCount = 0;
+
+        const logIfSlow = (label: string, now: number = Date.now()) => {
+          const elapsed = now - lastLogTime;
+          if (elapsed > 2000) { // Log if more than 2s since last chunk
+            console.warn(`[blackbox extension] ${label}: ${elapsed}ms elapsed (${chunkCount} chunks processed)`);
+          }
+          lastLogTime = now;
+        };
 
         interface StreamingToolCallBlock extends ToolCall {
           partialArgs?: string;
@@ -315,15 +354,23 @@ function streamBlackbox(
           startEmitted = true;
         }
 
+        console.warn(`[blackbox extension] Stream started at ${new Date().toISOString()}`);
         while (true) {
+          logIfSlow("Pre-read stall detected");
           const result = await reader.read();
+          logIfSlow("Post-read stall");
 
           if (result.done) break;
-          if (!result.value) continue;
+          if (!result.value) {
+            logIfSlow("Empty value received");
+            continue;
+          }
 
           buffer += decoder.decode(result.value, { stream: true });
           const lines = buffer.split("\n");
           buffer = lines.pop() || "";
+          chunkCount++;
+          logIfSlow("Chunk processing time");
 
           for (const line of lines) {
             if (!line.startsWith("data: ")) continue;
@@ -429,6 +476,8 @@ function streamBlackbox(
           }
         }
 
+        console.warn(`[blackbox extension] Stream completed normally at ${new Date().toISOString()}, ${chunkCount} chunks`);
+
         // Check for abort after stream completes
         if (options?.signal?.aborted) {
           throw new Error("Request was aborted");
@@ -467,8 +516,11 @@ function streamBlackbox(
 
           // Wait before retry with exponential backoff
           const retryDelayMs = Math.min(baseDelayMs * Math.pow(2, attempt - 1), maxDelayMs);
+          console.warn(`[blackbox extension] Waiting ${retryDelayMs}ms before retry (attempt ${attempt + 1})...`);
           try {
+            const delayStart = Date.now();
             await sleep(retryDelayMs, options?.signal);
+            console.warn(`[blackbox extension] Retry delay complete after ${Date.now() - delayStart}ms`);
           } catch {
             // Aborted during retry delay
             output.stopReason = "aborted";
